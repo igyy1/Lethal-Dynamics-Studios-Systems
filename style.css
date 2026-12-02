@@ -1,6 +1,5 @@
-
 /* =========================================
-   LETHAL DYNAMICS STUDIOS SYSTEMS
+LETHAL DYNAMICS STUDIOS SYSTEMS
    Main Stylesheet - Version 1.1
 ========================================= */
 
@@ -1993,4 +1992,29 @@ a {
 #responseChart svg [role="button"]:focus,
 #responseChart svg [role="button"]:focus-visible {
     outline: none !important;
+}
+.response-chart-stage {
+    position: relative;
+    width: 100%;
+    min-height: 340px;
+    overflow: visible;
+}
+
+.response-chart-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    min-height: 300px;
+}
+
+.response-chart-point {
+    cursor: pointer;
+    transition: r 0.15s ease;
+}
+
+.response-chart-point:hover,
+.response-chart-point:focus,
+.response-chart-point.selected {
+    r: 7;
+    outline: none;
 }
