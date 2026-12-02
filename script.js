@@ -1,13 +1,19 @@
-
 /* =========================================
    LETHAL DYNAMICS STUDIOS SYSTEMS
-   Main JavaScript - Version 3.5
+   Main JavaScript - Version 4.6
 
    Centralised Supabase Monitoring
    Website Directory
    Uptime Statistics
    Interactive Response History Graph
    24H / 7D / 30D Graph Filters
+   Cursor-Focused Mouse Wheel Zoom
+   Free Horizontal & Vertical Graph Panning
+   Slight Additional Downward Graph Movement
+   Fixed Graph Plot Area & Clipping
+   Smooth Drag Interaction
+   Reset Zoom Controls
+   Automatic Monitoring Updates
    Hover Tooltips & Measurement Selection
    Website Monitoring Details
 ========================================= */
@@ -26,14 +32,12 @@ const SUPABASE_ANON_KEY =
 const DATABASE_TABLE = "ld_website_checks";
 
 const REFRESH_INTERVAL = 30 * 1000;
+const RECENT_EVENTS_REFRESH_INTERVAL = 10 * 1000;
+const GRAPH_REFRESH_INTERVAL = 60 * 1000;
 
 const DEGRADED_RESPONSE_TIME = 2000;
-
 const STATS_FUNCTION = "ld_get_website_stats";
-
 const HISTORY_DAYS = 30;
-
-const HISTORY_LIMIT = 10000;
 
 
 /* =========================================
@@ -119,7 +123,13 @@ const elements = {
 
 let isLoading = false;
 let detailIsLoading = false;
+let recentEventsIsLoading = false;
+let graphIsLoading = false;
+
 let refreshTimer = null;
+let recentEventsTimer = null;
+let graphRefreshTimer = null;
+let midnightResetTimer = null;
 
 let currentPage = "overview";
 let selectedWebsiteId = null;
@@ -127,20 +137,27 @@ let selectedWebsiteId = null;
 let selectedResponseRange = "24h";
 let currentResponseHistory = [];
 
+let graphZoom = null;
+let graphPlotConfig = null;
+let graphPan = null;
+
+let graphAnimationFrame = null;
+let pendingGraphPointerEvent = null;
+
 const websiteResults = new Map();
 const detailCache = new Map();
 
+let detailLoadToken = 0;
+
 const RESPONSE_RANGES = {
     "24h": {
-        label: "24 Hours",
+        label: "Today",
         duration: 24 * 60 * 60 * 1000
     },
-
     "7d": {
         label: "7 Days",
         duration: 7 * 24 * 60 * 60 * 1000
     },
-
     "30d": {
         label: "30 Days",
         duration: 30 * 24 * 60 * 60 * 1000
@@ -162,13 +179,9 @@ function escapeHTML(value) {
     })[character]);
 }
 
-
 function setText(element, value) {
-    if (element) {
-        element.textContent = value;
-    }
+    if (element) element.textContent = value;
 }
-
 
 function formatResponseTime(time) {
     if (
@@ -181,7 +194,6 @@ function formatResponseTime(time) {
 
     return `${Math.round(Number(time))} ms`;
 }
-
 
 function formatDate(date) {
     if (!date) return "Not checked";
@@ -202,7 +214,6 @@ function formatDate(date) {
     }).format(parsedDate);
 }
 
-
 function formatTime(date) {
     if (!date) return "Unknown";
 
@@ -219,13 +230,10 @@ function formatTime(date) {
     }).format(parsedDate);
 }
 
-
 function formatGraphDate(date, range) {
     const parsedDate = new Date(date);
 
-    if (Number.isNaN(parsedDate.getTime())) {
-        return "";
-    }
+    if (Number.isNaN(parsedDate.getTime())) return "";
 
     if (range === "24h") {
         return new Intl.DateTimeFormat("en-GB", {
@@ -240,11 +248,9 @@ function formatGraphDate(date, range) {
     }).format(parsedDate);
 }
 
-
 function getWebsiteById(id) {
     return websites.find(website => website.id === id);
 }
-
 
 function getLatestCheckTime() {
     const dates = Array.from(websiteResults.values())
@@ -253,38 +259,38 @@ function getLatestCheckTime() {
         .map(date => new Date(date).getTime())
         .filter(Number.isFinite);
 
-    if (!dates.length) return null;
-
-    return new Date(Math.max(...dates));
+    return dates.length
+        ? new Date(Math.max(...dates))
+        : null;
 }
 
+function getStartOfToday() {
+    const now = new Date();
+
+    return new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate()
+    );
+}
+
+function getNextMidnight() {
+    const now = new Date();
+
+    return new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1
+    );
+}
 
 function getStatusInformation(status) {
     const statuses = {
-        online: {
-            label: "Operational",
-            class: "online"
-        },
-
-        degraded: {
-            label: "Degraded",
-            class: "warning"
-        },
-
-        offline: {
-            label: "Offline",
-            class: "offline"
-        },
-
-        unknown: {
-            label: "Unknown",
-            class: "warning"
-        },
-
-        pending: {
-            label: "Awaiting Data",
-            class: "warning"
-        }
+        online: { label: "Operational", class: "online" },
+        degraded: { label: "Degraded", class: "warning" },
+        offline: { label: "Offline", class: "offline" },
+        unknown: { label: "Unknown", class: "warning" },
+        pending: { label: "Awaiting Data", class: "warning" }
     };
 
     return statuses[status] || statuses.unknown;
@@ -298,7 +304,6 @@ function getStatusInformation(status) {
 async function supabaseRequest(path, options = {}) {
     const response = await fetch(`${SUPABASE_URL}${path}`, {
         ...options,
-
         headers: {
             "apikey": SUPABASE_ANON_KEY,
             "Authorization": `Bearer ${SUPABASE_ANON_KEY}`,
@@ -315,16 +320,14 @@ async function supabaseRequest(path, options = {}) {
         );
     }
 
-    if (response.status === 204) {
-        return null;
-    }
+    if (response.status === 204) return null;
 
     return response.json();
 }
 
 
 /* =========================================
-   7. FETCH LATEST MONITORING RESULTS
+   7. DATABASE FETCH FUNCTIONS
 ========================================= */
 
 async function fetchMonitoringData() {
@@ -335,25 +338,18 @@ async function fetchMonitoringData() {
     });
 
     return supabaseRequest(
-        `/rest/v1/${DATABASE_TABLE}?${parameters.toString()}`
+        `/rest/v1/${DATABASE_TABLE}?${parameters}`
     );
 }
-
-
-/* =========================================
-   8. FETCH WEBSITE STATISTICS
-========================================= */
 
 async function fetchWebsiteStatistics(websiteId) {
     return supabaseRequest(
         `/rest/v1/rpc/${STATS_FUNCTION}`,
         {
             method: "POST",
-
             headers: {
                 "Content-Type": "application/json"
             },
-
             body: JSON.stringify({
                 p_website_id: websiteId
             })
@@ -361,32 +357,97 @@ async function fetchWebsiteStatistics(websiteId) {
     );
 }
 
-
-/* =========================================
-   9. FETCH 30 DAYS OF RESPONSE HISTORY
-========================================= */
-
 async function fetchResponseHistory(websiteId) {
     const startDate = new Date(
-        Date.now() - HISTORY_DAYS * 24 * 60 * 60 * 1000
+        Date.now() - HISTORY_DAYS * 86400000
     );
 
     const parameters = new URLSearchParams({
         select: "website_id,is_online,status_code,response_time_ms,error,checked_at",
         website_id: `eq.${websiteId}`,
         checked_at: `gte.${startDate.toISOString()}`,
-        order: "checked_at.asc",
-        limit: String(HISTORY_LIMIT)
+        order: "checked_at.asc"
+    });
+
+    const pageSize = 1000;
+    const allRecords = [];
+
+    for (let offset = 0; ; offset += pageSize) {
+        const pageParameters = new URLSearchParams(parameters);
+
+        const page = await supabaseRequest(
+            `/rest/v1/${DATABASE_TABLE}?${pageParameters}`,
+            {
+                headers: {
+                    "Range-Unit": "items",
+                    "Range": `${offset}-${offset + pageSize - 1}`
+                }
+            }
+        );
+
+        if (!Array.isArray(page) || !page.length) break;
+
+        allRecords.push(...page);
+
+        if (page.length < pageSize) break;
+    }
+
+    return allRecords;
+}
+
+async function fetchRecentMonitoringEvents(websiteId) {
+    const parameters = new URLSearchParams({
+        select: "website_id,is_online,status_code,response_time_ms,error,checked_at",
+        website_id: `eq.${websiteId}`,
+        order: "checked_at.desc",
+        limit: "20"
     });
 
     return supabaseRequest(
-        `/rest/v1/${DATABASE_TABLE}?${parameters.toString()}`
+        `/rest/v1/${DATABASE_TABLE}?${parameters}`
     );
 }
 
 
 /* =========================================
-   10. INITIALISE WEBSITES
+   8. RECENT EVENTS REFRESH
+========================================= */
+
+async function refreshRecentMonitoringEvents() {
+    if (
+        currentPage !== "detail" ||
+        !selectedWebsiteId ||
+        recentEventsIsLoading
+    ) return;
+
+    const websiteId = selectedWebsiteId;
+
+    recentEventsIsLoading = true;
+
+    try {
+        const events = await fetchRecentMonitoringEvents(websiteId);
+
+        if (
+            currentPage !== "detail" ||
+            selectedWebsiteId !== websiteId
+        ) return;
+
+        renderMonitoringEvents(events);
+
+    } catch (error) {
+        console.error(
+            "[LD Systems] Recent events refresh failed:",
+            error
+        );
+
+    } finally {
+        recentEventsIsLoading = false;
+    }
+}
+
+
+/* =========================================
+   9. INITIALISE WEBSITES
 ========================================= */
 
 function initialiseWebsites() {
@@ -407,7 +468,7 @@ function initialiseWebsites() {
 
 
 /* =========================================
-   11. PROCESS MONITORING RESULTS
+   10. PROCESS MONITORING DATA
 ========================================= */
 
 function processMonitoringData(data) {
@@ -451,10 +512,7 @@ function processMonitoringData(data) {
 
         if (record.is_online === false) {
             status = "offline";
-        } else if (
-            statusCode !== null &&
-            statusCode >= 400
-        ) {
+        } else if (statusCode !== null && statusCode >= 400) {
             status = "degraded";
         } else if (
             responseTime !== null &&
@@ -480,7 +538,7 @@ function processMonitoringData(data) {
 
 
 /* =========================================
-   12. REFRESH MAIN MONITORING DATA
+   11. MAIN MONITORING REFRESH
 ========================================= */
 
 async function refreshMonitoringData() {
@@ -542,23 +600,15 @@ async function refreshMonitoringData() {
 
 
 /* =========================================
-   13. UPDATE MAIN STATISTICS
+   12. STATISTICS
 ========================================= */
 
 function updateStatistics() {
     const results = Array.from(websiteResults.values());
 
-    const online = results.filter(
-        website => website.status === "online"
-    ).length;
-
-    const degraded = results.filter(
-        website => website.status === "degraded"
-    ).length;
-
-    const offline = results.filter(
-        website => website.status === "offline"
-    ).length;
+    const online = results.filter(w => w.status === "online").length;
+    const degraded = results.filter(w => w.status === "degraded").length;
+    const offline = results.filter(w => w.status === "offline").length;
 
     setText(elements.total, results.length);
     setText(elements.online, online);
@@ -569,95 +619,54 @@ function updateStatistics() {
     setText(elements.directoryWebsiteCount, results.length);
 }
 
-
-/* =========================================
-   14. GLOBAL SYSTEM STATUS
-========================================= */
-
 function updateGlobalStatus() {
     const results = Array.from(websiteResults.values());
 
     if (!results.length) {
         setText(elements.globalStatus, "No Websites Registered");
-
-        setText(
-            elements.globalDescription,
-            "There are currently no registered websites."
-        );
-
+        setText(elements.globalDescription, "There are currently no registered websites.");
         setText(elements.globalLabel, "NO WEBSITES");
-
         setGlobalIndicator("warning");
-
         return;
     }
 
-    const online = results.filter(
-        website => website.status === "online"
-    ).length;
+    const online = results.filter(w => w.status === "online").length;
+    const degraded = results.filter(w => w.status === "degraded").length;
+    const offline = results.filter(w => w.status === "offline").length;
 
-    const degraded = results.filter(
-        website => website.status === "degraded"
-    ).length;
-
-    const offline = results.filter(
-        website => website.status === "offline"
-    ).length;
-
-    const unknown = results.filter(
-        website =>
-            website.status === "unknown" ||
-            website.status === "pending"
+    const unknown = results.filter(w =>
+        w.status === "unknown" || w.status === "pending"
     ).length;
 
     if (offline > 0) {
         setText(elements.globalStatus, "System Issues Detected");
-
-        setText(
-            elements.globalDescription,
-            `${offline} website(s) are currently offline.`
-        );
-
+        setText(elements.globalDescription, `${offline} website(s) are currently offline.`);
         setText(elements.globalLabel, "SERVICE DISRUPTION");
-
         setGlobalIndicator("offline");
-
         return;
     }
 
     if (degraded > 0 || unknown > 0) {
         setText(elements.globalStatus, "Partial Degradation");
-
         setText(
             elements.globalDescription,
             "Some websites are experiencing issues or have no available monitoring results."
         );
-
         setText(elements.globalLabel, "DEGRADED");
-
         setGlobalIndicator("warning");
-
         return;
     }
 
     if (online === results.length) {
         setText(elements.globalStatus, "All Systems Operational");
-
         setText(
             elements.globalDescription,
             "All monitored websites are responding normally."
         );
-
         setText(elements.globalLabel, "OPERATIONAL");
-
         setGlobalIndicator("online");
     }
 }
-
-
-/* =========================================
-   15. GLOBAL STATUS INDICATOR
-========================================= */
 
 function setGlobalIndicator(status) {
     if (!elements.globalIndicator) return;
@@ -679,34 +688,24 @@ function setGlobalIndicator(status) {
 
 
 /* =========================================
-   16. WEBSITE CARD GENERATOR
+   13. WEBSITE CARDS
 ========================================= */
 
 function createWebsiteCard(website) {
-    const statusInformation =
-        getStatusInformation(website.status);
-
-    const responseTime =
-        formatResponseTime(website.responseTime);
+    const statusInformation = getStatusInformation(website.status);
 
     const statusCode = website.statusCode !== null
         ? `HTTP ${escapeHTML(website.statusCode)}`
         : "N/A";
-
-    const lastChecked =
-        formatDate(website.lastChecked);
 
     return `
         <article class="website-card">
 
             <div class="website-card-main">
 
-                <div class="website-card-icon">
-                    ◈
-                </div>
+                <div class="website-card-icon">◈</div>
 
                 <div class="website-information">
-
                     <h3>${escapeHTML(website.name)}</h3>
 
                     <a
@@ -724,7 +723,6 @@ function createWebsiteCard(website) {
                             ? `<small class="website-error">${escapeHTML(website.error)}</small>`
                             : ""
                     }
-
                 </div>
 
             </div>
@@ -733,7 +731,7 @@ function createWebsiteCard(website) {
 
                 <div class="website-metric">
                     <span>RESPONSE TIME</span>
-                    <strong>${responseTime}</strong>
+                    <strong>${formatResponseTime(website.responseTime)}</strong>
                 </div>
 
                 <div class="website-metric">
@@ -743,7 +741,7 @@ function createWebsiteCard(website) {
 
                 <div class="website-metric">
                     <span>LAST CHECKED</span>
-                    <strong>${escapeHTML(lastChecked)}</strong>
+                    <strong>${escapeHTML(formatDate(website.lastChecked))}</strong>
                 </div>
 
             </div>
@@ -751,13 +749,10 @@ function createWebsiteCard(website) {
             <div class="website-card-actions">
 
                 <div class="website-card-status">
-
                     <span class="status-indicator ${statusInformation.class}"></span>
-
                     <span class="status-text ${statusInformation.class}">
                         ${statusInformation.label}
                     </span>
-
                 </div>
 
                 <button
@@ -774,11 +769,6 @@ function createWebsiteCard(website) {
     `;
 }
 
-
-/* =========================================
-   17. RENDER WEBSITE DIRECTORY
-========================================= */
-
 function renderWebsites() {
     const results = Array.from(websiteResults.values());
 
@@ -789,10 +779,7 @@ function renderWebsites() {
                 <div class="empty-state">
                     <div class="empty-icon">◈</div>
                     <h3>No Websites Registered</h3>
-                    <p>
-                        There are currently no registered websites
-                        with LD Systems.
-                    </p>
+                    <p>There are currently no registered websites with LD Systems.</p>
                 </div>
             `;
     }
@@ -818,19 +805,15 @@ function renderWebsites() {
         return matchesSearch && matchesStatus;
     });
 
-    elements.websiteDirectoryList.innerHTML =
-        filteredResults.length
-            ? filteredResults.map(createWebsiteCard).join("")
-            : `
-                <div class="empty-state directory-empty">
-                    <div class="empty-icon">⌕</div>
-                    <h3>No Matching Websites</h3>
-                    <p>
-                        Try changing your search or selecting
-                        a different status filter.
-                    </p>
-                </div>
-            `;
+    elements.websiteDirectoryList.innerHTML = filteredResults.length
+        ? filteredResults.map(createWebsiteCard).join("")
+        : `
+            <div class="empty-state directory-empty">
+                <div class="empty-icon">⌕</div>
+                <h3>No Matching Websites</h3>
+                <p>Try changing your search or selecting a different status filter.</p>
+            </div>
+        `;
 
     setText(
         elements.websiteResultsCount,
@@ -838,18 +821,11 @@ function renderWebsites() {
     );
 }
 
-
-/* =========================================
-   18. REFRESH BUTTON STATES
-========================================= */
-
 function setRefreshButtonState(loading) {
-    const buttons = [
+    [
         elements.refreshButton,
         elements.websitePageRefreshButton
-    ];
-
-    buttons.forEach(button => {
+    ].forEach(button => {
         if (!button) return;
 
         button.disabled = loading;
@@ -862,7 +838,7 @@ function setRefreshButtonState(loading) {
 
 
 /* =========================================
-   19. WEBSITE DETAIL: CURRENT STATUS
+   14. WEBSITE DETAIL STATUS
 ========================================= */
 
 function renderDetailCurrentStatus() {
@@ -872,40 +848,30 @@ function renderDetailCurrentStatus() {
 
     if (!website) return;
 
-    const statusInformation =
-        getStatusInformation(website.status);
+    const info = getStatusInformation(website.status);
 
     setText(elements.detailName, website.name);
     setText(elements.detailDescription, website.description);
-
-    setText(elements.detailStatus, statusInformation.label);
-
-    setText(
-        elements.detailStatusLabel,
-        statusInformation.label.toUpperCase()
-    );
+    setText(elements.detailStatus, info.label);
+    setText(elements.detailStatusLabel, info.label.toUpperCase());
 
     let description;
 
     if (website.status === "online") {
-        description =
-            "The latest monitoring result indicates that this website is responding normally.";
+        description = "The latest monitoring result indicates that this website is responding normally.";
     } else if (website.status === "offline") {
-        description =
-            "The latest monitoring result indicates that this website is not responding.";
+        description = "The latest monitoring result indicates that this website is not responding.";
     } else if (website.status === "degraded") {
-        description =
-            "The website is responding but may be experiencing performance or HTTP issues.";
+        description = "The website is responding but may be experiencing performance or HTTP issues.";
     } else {
-        description =
-            "Waiting for a valid monitoring result.";
+        description = "Waiting for a valid monitoring result.";
     }
 
     setText(elements.detailStatusDescription, description);
 
     if (elements.detailStatusIndicator) {
         elements.detailStatusIndicator.className =
-            `status-indicator ${statusInformation.class}`;
+            `status-indicator ${info.class}`;
     }
 
     if (elements.detailUrl) {
@@ -913,55 +879,29 @@ function renderDetailCurrentStatus() {
         elements.detailUrl.textContent = website.url;
     }
 
-    setText(
-        elements.detailLastChecked,
-        formatDate(website.lastChecked)
-    );
+    setText(elements.detailLastChecked, formatDate(website.lastChecked));
 }
 
-
-/* =========================================
-   20. UPTIME STATISTICS
-========================================= */
-
 function formatUptime(value) {
-    if (value === null || value === undefined) {
-        return "N/A";
-    }
+    if (value === null || value === undefined) return "N/A";
 
     const number = Number(value);
 
-    if (!Number.isFinite(number)) {
-        return "N/A";
-    }
-
-    return `${number.toFixed(2)}%`;
+    return Number.isFinite(number)
+        ? `${number.toFixed(2)}%`
+        : "N/A";
 }
 
-
 function renderWebsiteStatistics(stats) {
-    if (Array.isArray(stats)) {
-        stats = stats[0];
-    }
+    if (Array.isArray(stats)) stats = stats[0];
 
     if (!stats) {
         throw new Error("No statistics were returned.");
     }
 
-    setText(
-        elements.uptime24h,
-        formatUptime(stats.uptime_24h)
-    );
-
-    setText(
-        elements.uptime7d,
-        formatUptime(stats.uptime_7d)
-    );
-
-    setText(
-        elements.uptime30d,
-        formatUptime(stats.uptime_30d)
-    );
+    setText(elements.uptime24h, formatUptime(stats.uptime_24h));
+    setText(elements.uptime7d, formatUptime(stats.uptime_7d));
+    setText(elements.uptime30d, formatUptime(stats.uptime_30d));
 
     const average = stats.average_response_time;
 
@@ -972,53 +912,464 @@ function renderWebsiteStatistics(stats) {
             : "N/A"
     );
 
-    setText(
-        elements.successfulChecks,
-        stats.successful_checks ?? 0
-    );
-
-    setText(
-        elements.failedChecks,
-        stats.failed_checks ?? 0
-    );
+    setText(elements.successfulChecks, stats.successful_checks ?? 0);
+    setText(elements.failedChecks, stats.failed_checks ?? 0);
 }
 
 
 /* =========================================
-   21. RESPONSE HISTORY RANGE FILTER
+   15. GRAPH RANGE FILTERING
 ========================================= */
 
 function getFilteredResponseHistory(records, range) {
-    const rangeInformation = RESPONSE_RANGES[range];
+    const now = Date.now();
 
-    if (!rangeInformation) return [];
-
-    const cutoff = Date.now() - rangeInformation.duration;
+    const cutoff = range === "24h"
+        ? getStartOfToday().getTime()
+        : now - (RESPONSE_RANGES[range]?.duration || 0);
 
     return records.filter(record => {
         if (!record.checked_at) return false;
 
         const timestamp = new Date(record.checked_at).getTime();
 
-        return (
-            Number.isFinite(timestamp) &&
-            timestamp >= cutoff
-        );
+        return Number.isFinite(timestamp) &&
+            timestamp >= cutoff &&
+            timestamp <= now;
     });
 }
-
 
 function setResponseRange(range) {
     if (!RESPONSE_RANGES[range]) return;
 
     selectedResponseRange = range;
 
+    resetResponseZoom(false);
+
     renderResponseChart(currentResponseHistory);
 }
 
 
 /* =========================================
-   22. INTERACTIVE RESPONSE TIME GRAPH
+   16. GRAPH VIEW AND INTERACTION HELPERS
+========================================= */
+
+function resetResponseZoom(render = true) {
+    graphZoom = null;
+    graphPan = null;
+
+    if (graphAnimationFrame) {
+        cancelAnimationFrame(graphAnimationFrame);
+        graphAnimationFrame = null;
+    }
+
+    pendingGraphPointerEvent = null;
+
+    if (render && elements.responseChart) {
+        renderResponseChart(currentResponseHistory);
+    }
+}
+
+function clampGraphValue(value, minimum, maximum) {
+    return Math.max(minimum, Math.min(maximum, value));
+}
+
+function getSVGPointerPosition(event, svg) {
+    if (!svg) return null;
+
+    const matrix = svg.getScreenCTM();
+
+    if (!matrix) return null;
+
+    const point = svg.createSVGPoint();
+
+    point.x = event.clientX;
+    point.y = event.clientY;
+
+    const transformed = point.matrixTransform(matrix.inverse());
+
+    return {
+        x: transformed.x,
+        y: transformed.y
+    };
+}
+
+/*
+   The graph view is independent of measurement boundaries.
+
+   The graph can be moved horizontally and vertically
+   without changing the fixed plotting rectangle.
+*/
+
+function getCurrentGraphBounds(config) {
+    if (graphZoom) return { ...graphZoom };
+
+    return {
+        xMin: config.baseTimeStart,
+        xMax: config.baseTimeEnd,
+        yMin: config.baseChartMin,
+        yMax: config.baseChartMax
+    };
+}
+
+function saveGraphBounds(bounds, config) {
+    const isOriginalView =
+        Math.abs(bounds.xMin - config.baseTimeStart) < 1 &&
+        Math.abs(bounds.xMax - config.baseTimeEnd) < 1 &&
+        Math.abs(bounds.yMin - config.baseChartMin) < 0.1 &&
+        Math.abs(bounds.yMax - config.baseChartMax) < 0.1;
+
+    graphZoom = isOriginalView
+        ? null
+        : { ...bounds };
+}
+
+
+/* =========================================
+   17. MOUSE WHEEL ZOOM
+========================================= */
+
+function handleGraphWheel(event) {
+    const svg = event.target.closest?.(".response-chart-svg");
+
+    if (!svg || !graphPlotConfig || graphPan) return;
+
+    const config = graphPlotConfig;
+    const pointer = getSVGPointerPosition(event, svg);
+
+    if (!pointer) return;
+
+    const insidePlot =
+        pointer.x >= config.paddingLeft &&
+        pointer.x <= config.width - config.paddingRight &&
+        pointer.y >= config.paddingTop &&
+        pointer.y <= config.height - config.paddingBottom;
+
+    if (!insidePlot) return;
+
+    event.preventDefault();
+
+    const current = getCurrentGraphBounds(config);
+
+    const xRange = current.xMax - current.xMin;
+    const yRange = current.yMax - current.yMin;
+
+    const xRatio =
+        (pointer.x - config.paddingLeft) / config.chartWidth;
+
+    const yRatio =
+        (pointer.y - config.paddingTop) / config.chartHeight;
+
+    const anchorTime =
+        current.xMin + xRatio * xRange;
+
+    const anchorValue =
+        current.yMax - yRatio * yRange;
+
+    const factor = event.deltaY < 0 ? 0.80 : 1.25;
+
+    /*
+       Zoom limits are based on the selected time range.
+
+       This allows 24H, 7D and 30D to zoom independently
+       without using measurement boundaries as pan limits.
+    */
+
+    const selectedDuration =
+        RESPONSE_RANGES[selectedResponseRange].duration;
+
+    const newXRange = clampGraphValue(
+        xRange * factor,
+        1000,
+        selectedDuration
+    );
+
+    const newYRange = clampGraphValue(
+        yRange * factor,
+        1,
+        Math.max(config.baseChartMax - config.baseChartMin, 1)
+    );
+
+    const newBounds = {
+        xMin: anchorTime - xRatio * newXRange,
+        xMax: anchorTime + (1 - xRatio) * newXRange,
+
+        yMax: anchorValue + yRatio * newYRange,
+        yMin: anchorValue - (1 - yRatio) * newYRange
+    };
+
+    saveGraphBounds(newBounds, config);
+
+    renderResponseChart(currentResponseHistory);
+}
+
+
+/* =========================================
+   18. FREE GRAPH PANNING
+========================================= */
+
+/*
+   The plotting rectangle remains fixed.
+
+   Only the graph coordinate bounds move.
+
+   Horizontal movement:
+   - Drag left to move towards later measurements.
+   - Drag right to move towards earlier measurements.
+
+   Vertical movement:
+   - Drag upwards to move towards higher response times.
+   - Drag downwards to move towards lower response times.
+
+   A very small additional downward movement is allowed.
+
+   The SVG clipPath prevents graph content from escaping
+   the fixed plotting rectangle.
+*/
+
+function handleGraphPointerDown(event) {
+    if (event.button !== 0) return;
+
+    const svg = event.target.closest?.(".response-chart-svg");
+
+    if (!svg || !graphPlotConfig) return;
+
+    if (event.target.closest?.(".response-chart-point")) {
+        return;
+    }
+
+    const config = graphPlotConfig;
+    const pointer = getSVGPointerPosition(event, svg);
+
+    if (!pointer) return;
+
+    const insidePlot =
+        pointer.x >= config.paddingLeft &&
+        pointer.x <= config.width - config.paddingRight &&
+        pointer.y >= config.paddingTop &&
+        pointer.y <= config.height - config.paddingBottom;
+
+    if (!insidePlot) return;
+
+    const bounds = getCurrentGraphBounds(config);
+    const rect = svg.getBoundingClientRect();
+
+    graphPan = {
+        pointerId: event.pointerId,
+
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+
+        startBounds: { ...bounds },
+
+        chartWidth: config.chartWidth,
+        chartHeight: config.chartHeight,
+
+        svgWidth: config.width,
+        svgHeight: config.height,
+
+        screenWidth: rect.width,
+        screenHeight: rect.height
+    };
+
+    /*
+       Capture the pointer on the permanent chart container,
+       not the SVG that gets replaced during rendering.
+    */
+
+    elements.responseChart.setPointerCapture(event.pointerId);
+
+    svg.classList.add("is-panning");
+
+    event.preventDefault();
+}
+
+function applyGraphPointerMove(event) {
+    if (!graphPan || event.pointerId !== graphPan.pointerId) {
+        return;
+    }
+
+    const pan = graphPan;
+
+    if (!graphPlotConfig) return;
+
+    const deltaX =
+        (event.clientX - pan.startClientX) *
+        (pan.svgWidth / Math.max(pan.screenWidth, 1));
+
+    const deltaY =
+        (event.clientY - pan.startClientY) *
+        (pan.svgHeight / Math.max(pan.screenHeight, 1));
+
+    const original = pan.startBounds;
+
+    const timeRange = original.xMax - original.xMin;
+    const valueRange = original.yMax - original.yMin;
+
+    const timeShift =
+        -(deltaX / pan.chartWidth) * timeRange;
+
+    /*
+       Slightly reduce vertical drag sensitivity.
+       This makes small downward adjustments easier
+       and prevents the graph from moving too far at once.
+    */
+
+    const verticalSensitivity = 0.95;
+
+    const valueShift =
+        (deltaY / pan.chartHeight) *
+        valueRange *
+        verticalSensitivity;
+
+    const newBounds = {
+        xMin: original.xMin + timeShift,
+        xMax: original.xMax + timeShift,
+
+        yMin: original.yMin + valueShift,
+        yMax: original.yMax + valueShift
+    };
+
+    graphZoom = { ...newBounds };
+
+    renderResponseChart(currentResponseHistory);
+
+    elements.responseChart
+        .querySelector(".response-chart-svg")
+        ?.classList.add("is-panning");
+
+    event.preventDefault();
+}
+
+function handleGraphPointerMove(event) {
+    if (!graphPan || event.pointerId !== graphPan.pointerId) {
+        return;
+    }
+
+    pendingGraphPointerEvent = {
+        pointerId: event.pointerId,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        preventDefault: () => event.preventDefault()
+    };
+
+    if (graphAnimationFrame) return;
+
+    graphAnimationFrame = requestAnimationFrame(() => {
+        graphAnimationFrame = null;
+
+        if (!pendingGraphPointerEvent) return;
+
+        const latestEvent = pendingGraphPointerEvent;
+        pendingGraphPointerEvent = null;
+
+        applyGraphPointerMove(latestEvent);
+    });
+
+    event.preventDefault();
+}
+
+function handleGraphPointerUp(event) {
+    if (!graphPan || event.pointerId !== graphPan.pointerId) {
+        return;
+    }
+
+    if (graphAnimationFrame) {
+        cancelAnimationFrame(graphAnimationFrame);
+        graphAnimationFrame = null;
+    }
+
+    if (pendingGraphPointerEvent) {
+        applyGraphPointerMove(pendingGraphPointerEvent);
+        pendingGraphPointerEvent = null;
+    }
+
+    graphPan = null;
+
+    if (
+        elements.responseChart.hasPointerCapture?.(event.pointerId)
+    ) {
+        elements.responseChart.releasePointerCapture(event.pointerId);
+    }
+
+    elements.responseChart
+        .querySelectorAll(".response-chart-svg")
+        .forEach(svg => svg.classList.remove("is-panning"));
+}
+
+
+/* =========================================
+   19. GRAPH INTERACTION STYLES
+========================================= */
+
+function installGraphZoomStyles() {
+    if (getElement("ldGraphZoomStyles")) return;
+
+    const style = document.createElement("style");
+
+    style.id = "ldGraphZoomStyles";
+
+    style.textContent = `
+        .response-chart-svg {
+            cursor: grab;
+            user-select: none;
+            touch-action: none;
+            overflow: hidden;
+            display: block;
+            width: 100%;
+        }
+
+        .response-chart-svg.is-panning {
+            cursor: grabbing !important;
+        }
+
+        .response-chart-svg .response-chart-point {
+            cursor: pointer;
+        }
+
+        .response-chart-svg .response-chart-point:hover {
+            filter: brightness(1.2);
+        }
+
+        .response-chart-svg .response-chart-point.selected {
+            stroke: #A855F7;
+            stroke-width: 4;
+            filter: brightness(1.3);
+        }
+
+        .response-reset-zoom {
+            margin-left: 5px;
+        }
+
+        .response-reset-zoom:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+        }
+
+        .response-chart-zoom-hint {
+            padding: 8px 12px;
+            color: #9992A8;
+            font-size: 11px;
+            text-align: center;
+        }
+
+        .response-chart-stage {
+            position: relative;
+            width: 100%;
+            overflow: hidden;
+        }
+
+        .response-chart-tooltip {
+            pointer-events: none;
+        }
+    `;
+
+    document.head.appendChild(style);
+}
+
+
+/* =========================================
+   20. RESPONSE HISTORY GRAPH
 ========================================= */
 
 function renderResponseChart(records) {
@@ -1027,6 +1378,8 @@ function renderResponseChart(records) {
     if (Array.isArray(records)) {
         currentResponseHistory = records;
     }
+
+    const now = Date.now();
 
     const filteredRecords = getFilteredResponseHistory(
         currentResponseHistory,
@@ -1041,12 +1394,10 @@ function renderResponseChart(records) {
             Number.isFinite(Number(record.response_time_ms))
         )
         .sort((a, b) =>
-            new Date(a.checked_at).getTime() -
-            new Date(b.checked_at).getTime()
+            new Date(a.checked_at) - new Date(b.checked_at)
         );
 
-    const rangeLabel =
-        RESPONSE_RANGES[selectedResponseRange].label;
+    const rangeLabel = RESPONSE_RANGES[selectedResponseRange].label;
 
     const rangeButtons = `
         <div class="response-chart-toolbar">
@@ -1056,9 +1407,9 @@ function renderResponseChart(records) {
                 <span class="response-chart-period">${rangeLabel}</span>
             </div>
 
-            <div class="response-range-selector" role="group" aria-label="Response history time range">
+            <div class="response-range-selector" role="group">
 
-                ${Object.entries(RESPONSE_RANGES).map(([key, value]) => `
+                ${Object.keys(RESPONSE_RANGES).map(key => `
                     <button
                         type="button"
                         class="response-range-button ${selectedResponseRange === key ? "active" : ""}"
@@ -1069,84 +1420,178 @@ function renderResponseChart(records) {
                     </button>
                 `).join("")}
 
+                <button
+                    type="button"
+                    class="response-range-button response-reset-zoom"
+                    data-reset-response-zoom
+                    ${graphZoom ? "" : "disabled"}
+                >
+                    Reset Zoom
+                </button>
+
             </div>
 
         </div>
     `;
 
-    if (elements.responseChart) {
-        elements.responseChart._responsePoints = [];
-    }
+    elements.responseChart._responsePoints = [];
 
     setText(
         elements.responseHistoryCount,
         `${validRecords.length} RECORDS`
     );
 
-    if (validRecords.length === 0) {
+    if (!validRecords.length) {
+        graphPlotConfig = null;
+        graphZoom = null;
+
         elements.responseChart.innerHTML = `
             ${rangeButtons}
 
             <div class="response-chart-empty">
                 <div class="empty-icon">◈</div>
                 <h3>No Response Measurements</h3>
-                <p>
-                    No successful response-time measurements
-                    are available for the selected period.
-                </p>
+                <p>No successful response-time measurements are available for the selected period.</p>
             </div>
         `;
 
         setText(elements.graphAverage, "-- ms");
-
         return;
     }
 
-    const width = 900;
-    const height = 290;
+    /*
+       Fixed SVG dimensions.
 
-    const paddingLeft = 58;
-    const paddingRight = 24;
-    const paddingTop = 28;
-    const paddingBottom = 42;
+       These dimensions never change when panning.
+       Only the graph coordinate bounds change.
+    */
 
-    const chartWidth =
-        width - paddingLeft - paddingRight;
+    const width = 1000;
+    const height = 380;
 
-    const chartHeight =
-        height - paddingTop - paddingBottom;
+    const paddingLeft = 68;
+    const paddingRight = 30;
+    const paddingTop = 32;
+    const paddingBottom = 48;
+
+    const chartWidth = width - paddingLeft - paddingRight;
+    const chartHeight = height - paddingTop - paddingBottom;
 
     const values = validRecords.map(record =>
         Number(record.response_time_ms)
     );
 
-    const maxValue = Math.max(...values, 100);
+    const timestamps = validRecords.map(record =>
+        new Date(record.checked_at).getTime()
+    );
 
-    const chartMax =
-        Math.max(100, Math.ceil(maxValue / 50) * 50);
+    const minimumValue = Math.min(...values);
+    const maximumValue = Math.max(...values);
 
-    const firstTime =
-        new Date(validRecords[0].checked_at).getTime();
+    const spread = Math.max(maximumValue - minimumValue, 50);
+    const zoomPadding = Math.max(spread * 0.25, 20);
 
-    const lastTime =
-        new Date(validRecords[validRecords.length - 1].checked_at).getTime();
+    const baseChartMin = Math.max(
+        0,
+        Math.floor((minimumValue - zoomPadding) / 25) * 25
+    );
 
-    const timeRange = Math.max(lastTime - firstTime, 1);
+    const baseChartMax = Math.max(
+        baseChartMin + 50,
+        Math.ceil((maximumValue + zoomPadding) / 25) * 25
+    );
+
+    /*
+       Each selected range receives its own time window.
+
+       24H starts at local midnight.
+       7D covers the previous seven days.
+       30D covers the previous thirty days.
+    */
+
+    const baseTimeStart = selectedResponseRange === "24h"
+        ? getStartOfToday().getTime()
+        : now - RESPONSE_RANGES[selectedResponseRange].duration;
+
+    const baseTimeEnd = now;
+
+    const baseBounds = {
+        xMin: baseTimeStart,
+        xMax: baseTimeEnd,
+        yMin: baseChartMin,
+        yMax: baseChartMax
+    };
+
+    graphPlotConfig = {
+        width,
+        height,
+        paddingLeft,
+        paddingRight,
+        paddingTop,
+        paddingBottom,
+        chartWidth,
+        chartHeight,
+
+        baseTimeStart,
+        baseTimeEnd,
+        baseChartMin,
+        baseChartMax
+    };
+
+    /*
+       Preserve the current zoom and free-pan position.
+
+       Changing between 24H, 7D and 30D resets the view
+       through setResponseRange().
+    */
+
+    const currentBounds = graphZoom
+        ? { ...graphZoom }
+        : { ...baseBounds };
+
+    const isOriginalView =
+        Math.abs(currentBounds.xMin - baseTimeStart) < 1 &&
+        Math.abs(currentBounds.xMax - baseTimeEnd) < 1 &&
+        Math.abs(currentBounds.yMin - baseChartMin) < 0.1 &&
+        Math.abs(currentBounds.yMax - baseChartMax) < 0.1;
+
+    graphZoom = isOriginalView ? null : currentBounds;
+
+    const timeStart = currentBounds.xMin;
+    const timeEnd = currentBounds.xMax;
+    const chartMin = currentBounds.yMin;
+    const chartMax = currentBounds.yMax;
+
+    const timeRange = Math.max(timeEnd - timeStart, 1);
+    const valueRange = Math.max(chartMax - chartMin, 0.1);
+
+    graphPlotConfig = {
+        ...graphPlotConfig,
+
+        timeStart,
+        timeEnd,
+        chartMin,
+        chartMax
+    };
 
     function getX(record) {
-        const time = new Date(record.checked_at).getTime();
+        const timestamp = new Date(record.checked_at).getTime();
 
         return paddingLeft +
-            ((time - firstTime) / timeRange) * chartWidth;
+            ((timestamp - timeStart) / timeRange) * chartWidth;
     }
 
     function getY(record) {
         const value = Number(record.response_time_ms);
 
-        return paddingTop +
-            chartHeight -
-            (value / chartMax) * chartHeight;
+        return paddingTop + chartHeight -
+            ((value - chartMin) / valueRange) * chartHeight;
     }
+
+    /*
+       Keep all valid measurements available for rendering.
+       SVG clipping handles anything outside the plot area.
+    */
 
     const points = validRecords.map((record, index) => ({
         x: getX(record),
@@ -1160,15 +1605,14 @@ function renderResponseChart(records) {
         `${index === 0 ? "M" : "L"} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`
     ).join(" ");
 
-    const areaPath =
-        `${linePath} L ${points[points.length - 1].x} ${paddingTop + chartHeight} L ${points[0].x} ${paddingTop + chartHeight} Z`;
+    const areaPath = points.length
+        ? `${linePath} L ${points[points.length - 1].x} ${paddingTop + chartHeight} L ${points[0].x} ${paddingTop + chartHeight} Z`
+        : "";
 
-    const gridLines = [0, 1, 2, 3, 4].map(index => {
-        const y =
-            paddingTop + (chartHeight / 4) * index;
-
-        const value =
-            chartMax - (chartMax / 4) * index;
+    const gridLines = Array.from({ length: 6 }, (_, index) => {
+        const ratio = index / 5;
+        const y = paddingTop + chartHeight * ratio;
+        const value = chartMax - (chartMax - chartMin) * ratio;
 
         return `
             <line
@@ -1190,9 +1634,9 @@ function renderResponseChart(records) {
         `;
     }).join("");
 
-    const tickLabels = [0, 1, 2, 3, 4].map(index => {
+    const tickLabels = Array.from({ length: 5 }, (_, index) => {
         const ratio = index / 4;
-        const timestamp = firstTime + timeRange * ratio;
+        const timestamp = timeStart + timeRange * ratio;
 
         return `
             <text
@@ -1212,10 +1656,10 @@ function renderResponseChart(records) {
             data-point-index="${point.index}"
             cx="${point.x}"
             cy="${point.y}"
-            r="4.5"
+            r="5"
             fill="#8B35E8"
             stroke="#F5F2FA"
-            stroke-width="1.5"
+            stroke-width="2"
             tabindex="0"
             focusable="true"
             role="button"
@@ -1223,10 +1667,22 @@ function renderResponseChart(records) {
         />
     `).join("");
 
-    const average = values.reduce(
-        (total, value) => total + value,
-        0
-    ) / values.length;
+    const visibleValues = points
+        .filter(point =>
+            point.x >= paddingLeft &&
+            point.x <= width - paddingRight &&
+            point.y >= paddingTop &&
+            point.y <= height - paddingBottom
+        )
+        .map(point => point.value);
+
+    const average = visibleValues.length
+        ? visibleValues.reduce((total, value) => total + value, 0) / visibleValues.length
+        : 0;
+
+    const zoomStatus = graphZoom
+        ? "Drag to move freely • Scroll to zoom • Reset Zoom to return to the full view"
+        : "Drag to move freely • Scroll to zoom in and out";
 
     elements.responseChart.innerHTML = `
         ${rangeButtons}
@@ -1242,6 +1698,7 @@ function renderResponseChart(records) {
             >
 
                 <defs>
+
                     <linearGradient
                         id="ldGraphGradient"
                         x1="0"
@@ -1249,34 +1706,52 @@ function renderResponseChart(records) {
                         x2="0"
                         y2="1"
                     >
-                        <stop
-                            offset="0%"
-                            stop-color="#8B35E8"
-                            stop-opacity="0.27"
-                        />
-
-                        <stop
-                            offset="100%"
-                            stop-color="#8B35E8"
-                            stop-opacity="0.01"
-                        />
+                        <stop offset="0%" stop-color="#8B35E8" stop-opacity="0.30"/>
+                        <stop offset="100%" stop-color="#8B35E8" stop-opacity="0.01"/>
                     </linearGradient>
+
+                    <!-- Fixed plotting area -->
+
+                    <clipPath id="ldGraphPlotClip">
+                        <rect
+                            x="${paddingLeft}"
+                            y="${paddingTop}"
+                            width="${chartWidth}"
+                            height="${chartHeight}"
+                        />
+                    </clipPath>
+
                 </defs>
+
+                <!-- Fixed chart grid -->
 
                 ${gridLines}
 
-                <path
-                    d="${areaPath}"
-                    class="response-chart-area"
-                    fill="url(#ldGraphGradient)"
-                />
+                <!-- Graph contents clipped to the fixed plotting area -->
 
-                <path
-                    d="${linePath}"
-                    class="response-chart-line"
-                />
+                <g clip-path="url(#ldGraphPlotClip)">
 
-                ${circles}
+                    <path
+                        d="${areaPath}"
+                        class="response-chart-area"
+                        fill="url(#ldGraphGradient)"
+                    />
+
+                    <path
+                        d="${linePath}"
+                        class="response-chart-line"
+                        fill="none"
+                        stroke="#8B35E8"
+                        stroke-width="3"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    />
+
+                    ${circles}
+
+                </g>
+
+                <!-- Fixed axis labels -->
 
                 ${tickLabels}
 
@@ -1295,6 +1770,10 @@ function renderResponseChart(records) {
 
         </div>
 
+        <div class="response-chart-zoom-hint">
+            ${escapeHTML(zoomStatus)}
+        </div>
+
         <div
             class="selected-response-measurement"
             id="selectedResponseMeasurement"
@@ -1302,10 +1781,7 @@ function renderResponseChart(records) {
         >
 
             <div class="selected-response-main">
-
-                <span class="selected-response-label">
-                    SELECTED MEASUREMENT
-                </span>
+                <span class="selected-response-label">SELECTED MEASUREMENT</span>
 
                 <strong
                     id="selectedResponseValue"
@@ -1320,7 +1796,6 @@ function renderResponseChart(records) {
                 >
                     Select a graph point to view its measurement.
                 </span>
-
             </div>
 
             <div class="selected-response-type">
@@ -1331,13 +1806,8 @@ function renderResponseChart(records) {
         </div>
 
         <div class="response-chart-footer">
-            <span>
-                ${validRecords.length} successful measurements
-            </span>
-
-            <span>
-                Average: <strong>${formatResponseTime(average)}</strong>
-            </span>
+            <span>${visibleValues.length} visible measurements</span>
+            <span>Average: <strong>${formatResponseTime(average)}</strong></span>
         </div>
     `;
 
@@ -1345,20 +1815,19 @@ function renderResponseChart(records) {
 
     setText(
         elements.graphAverage,
-        formatResponseTime(average)
+        visibleValues.length ? formatResponseTime(average) : "-- ms"
     );
 }
 
 
 /* =========================================
-   23. GRAPH TOOLTIP
+   21. GRAPH TOOLTIP
 ========================================= */
 
 function showResponseTooltip(pointElement) {
     if (!elements.responseChart || !pointElement) return;
 
     const points = elements.responseChart._responsePoints || [];
-
     const index = Number(pointElement.dataset.pointIndex);
     const point = points[index];
 
@@ -1390,10 +1859,7 @@ function showResponseTooltip(pointElement) {
 
     const safeX = Math.max(
         tooltipWidth / 2 + 8,
-        Math.min(
-            pointX,
-            stageRect.width - tooltipWidth / 2 - 8
-        )
+        Math.min(pointX, stageRect.width - tooltipWidth / 2 - 8)
     );
 
     tooltip.style.left = `${safeX}px`;
@@ -1402,18 +1868,15 @@ function showResponseTooltip(pointElement) {
     tooltip.hidden = false;
 }
 
-
 function hideResponseTooltip() {
     const tooltip = getElement("responseChartTooltip");
 
-    if (tooltip) {
-        tooltip.hidden = true;
-    }
+    if (tooltip) tooltip.hidden = true;
 }
 
 
 /* =========================================
-   24. GRAPH POINT SELECTION
+   22. GRAPH POINT SELECTION
 ========================================= */
 
 function selectResponsePoint(index) {
@@ -1425,39 +1888,24 @@ function selectResponsePoint(index) {
 
     const point = points[index];
 
-    const measurementPanel =
-        getElement("selectedResponseMeasurement");
+    const panel = getElement("selectedResponseMeasurement");
+    const value = getElement("selectedResponseValue");
+    const date = getElement("selectedResponseDate");
 
-    const measurementValue =
-        getElement("selectedResponseValue");
+    if (!panel) return;
 
-    const measurementDate =
-        getElement("selectedResponseDate");
+    panel.hidden = false;
 
-    if (!measurementPanel) return;
-
-    measurementPanel.hidden = false;
-
-    setText(
-        measurementValue,
-        formatResponseTime(point.value)
-    );
-
-    setText(
-        measurementDate,
-        formatDate(point.date)
-    );
+    setText(value, formatResponseTime(point.value));
+    setText(date, formatDate(point.date));
 
     elements.responseChart
         .querySelectorAll(".response-chart-point")
-        .forEach(circle => {
-            circle.classList.remove("selected");
-        });
+        .forEach(circle => circle.classList.remove("selected"));
 
-    const selectedCircle =
-        elements.responseChart.querySelector(
-            `[data-point-index="${index}"]`
-        );
+    const selectedCircle = elements.responseChart.querySelector(
+        `[data-point-index="${index}"]`
+    );
 
     if (selectedCircle) {
         selectedCircle.classList.add("selected");
@@ -1468,24 +1916,27 @@ function selectResponsePoint(index) {
 
 
 /* =========================================
-   25. GRAPH INTERACTION EVENTS
+   23. GRAPH EVENT LISTENERS
 ========================================= */
 
 if (elements.responseChart) {
 
     elements.responseChart.addEventListener("click", event => {
+        const resetButton = event.target.closest?.(
+            "[data-reset-response-zoom]"
+        );
+
+        if (resetButton) {
+            resetResponseZoom(true);
+            return;
+        }
 
         const rangeButton = event.target.closest?.(
-            ".response-range-button"
+            "[data-response-range]"
         );
 
         if (rangeButton) {
-            const range = rangeButton.dataset.responseRange;
-
-            if (range) {
-                setResponseRange(range);
-            }
-
+            setResponseRange(rangeButton.dataset.responseRange);
             return;
         }
 
@@ -1493,78 +1944,81 @@ if (elements.responseChart) {
             ".response-chart-point"
         );
 
-        if (!point) return;
+        if (point) {
+            const index = Number(point.dataset.pointIndex);
 
-        const index = Number(point.dataset.pointIndex);
-
-        if (Number.isInteger(index)) {
-            selectResponsePoint(index);
+            if (Number.isInteger(index)) {
+                selectResponsePoint(index);
+            }
         }
     });
 
+    elements.responseChart.addEventListener(
+        "wheel",
+        handleGraphWheel,
+        { passive: false }
+    );
+
+    elements.responseChart.addEventListener(
+        "pointerdown",
+        handleGraphPointerDown
+    );
+
+    elements.responseChart.addEventListener(
+        "pointermove",
+        handleGraphPointerMove
+    );
+
+    elements.responseChart.addEventListener(
+        "pointerup",
+        handleGraphPointerUp
+    );
+
+    elements.responseChart.addEventListener(
+        "pointercancel",
+        handleGraphPointerUp
+    );
+
+    elements.responseChart.addEventListener(
+        "lostpointercapture",
+        handleGraphPointerUp
+    );
 
     elements.responseChart.addEventListener("pointerover", event => {
-        const point = event.target.closest?.(
-            ".response-chart-point"
-        );
+        const point = event.target.closest?.(".response-chart-point");
 
-        if (point) {
-            showResponseTooltip(point);
-        }
+        if (point) showResponseTooltip(point);
     });
 
-
     elements.responseChart.addEventListener("pointerout", event => {
-        const point = event.target.closest?.(
-            ".response-chart-point"
-        );
+        const point = event.target.closest?.(".response-chart-point");
 
         if (!point) return;
 
         if (
             event.relatedTarget &&
             point.contains(event.relatedTarget)
-        ) {
-            return;
-        }
+        ) return;
 
         hideResponseTooltip();
     });
 
-
     elements.responseChart.addEventListener("focusin", event => {
-        const point = event.target.closest?.(
-            ".response-chart-point"
-        );
+        const point = event.target.closest?.(".response-chart-point");
 
-        if (point) {
-            showResponseTooltip(point);
-        }
+        if (point) showResponseTooltip(point);
     });
-
 
     elements.responseChart.addEventListener("focusout", event => {
-        const point = event.target.closest?.(
-            ".response-chart-point"
-        );
+        const point = event.target.closest?.(".response-chart-point");
 
-        if (point) {
-            hideResponseTooltip();
-        }
+        if (point) hideResponseTooltip();
     });
 
-
     elements.responseChart.addEventListener("keydown", event => {
-        if (
-            event.key !== "Enter" &&
-            event.key !== " "
-        ) {
-            return;
-        }
+        if (event.key !== "Enter" && event.key !== " ") return;
 
-        const point = event.target.closest?.(
-            ".response-chart-point"
-        );
+        const point = event.target.closest?.(".response-chart-point");
 
         if (!point) return;
 
@@ -1576,30 +2030,25 @@ if (elements.responseChart) {
             selectResponsePoint(index);
         }
     });
-
 }
 
 
 /* =========================================
-   26. MONITORING EVENT HISTORY
+   24. MONITORING EVENT HISTORY
 ========================================= */
 
 function renderMonitoringEvents(records) {
     if (!elements.monitoringEvents) return;
 
-    if (!Array.isArray(records) || records.length === 0) {
+    if (!Array.isArray(records) || !records.length) {
         elements.monitoringEvents.innerHTML = `
             <div class="empty-state">
                 <h3>No Monitoring Events</h3>
-                <p>
-                    Monitoring events will appear here once checks
-                    have been recorded.
-                </p>
+                <p>Monitoring events will appear here once checks have been recorded.</p>
             </div>
         `;
 
         setText(elements.eventCount, "0 EVENTS");
-
         return;
     }
 
@@ -1609,105 +2058,86 @@ function renderMonitoringEvents(records) {
         )
         .slice(0, 20);
 
-    setText(
-        elements.eventCount,
-        `${recentRecords.length} EVENTS`
-    );
+    setText(elements.eventCount, `${recentRecords.length} EVENTS`);
 
-    elements.monitoringEvents.innerHTML =
-        recentRecords.map(record => {
-            const online = record.is_online === true;
+    elements.monitoringEvents.innerHTML = recentRecords.map(record => {
+        const online = record.is_online === true;
+        const statusClass = online ? "online" : "offline";
 
-            const statusClass = online ? "online" : "offline";
+        const statusText = online
+            ? "Successful Check"
+            : "Failed Check";
 
-            const statusText = online
-                ? "Successful Check"
-                : "Failed Check";
+        const httpStatus = record.status_code !== null
+            ? `HTTP ${escapeHTML(record.status_code)}`
+            : "No HTTP response";
 
-            const httpStatus = record.status_code !== null
-                ? `HTTP ${escapeHTML(record.status_code)}`
-                : "No HTTP response";
+        const response = record.response_time_ms !== null
+            ? formatResponseTime(Number(record.response_time_ms))
+            : "N/A";
 
-            const response = record.response_time_ms !== null
-                ? formatResponseTime(Number(record.response_time_ms))
-                : "N/A";
+        const error = record.error
+            ? `
+                <p style="margin-top:7px;color:#F07183;font-size:11px;">
+                    ${escapeHTML(record.error)}
+                </p>
+            `
+            : "";
 
-            const error = record.error
-                ? `
-                    <p style="
-                        margin-top:7px;
-                        color:#F07183;
-                        font-size:11px;
-                    ">
-                        ${escapeHTML(record.error)}
-                    </p>
-                `
-                : "";
+        return `
+            <article class="website-card">
 
-            return `
-                <article class="website-card">
+                <div class="website-card-main">
+                    <div class="website-card-icon">${online ? "✓" : "×"}</div>
 
-                    <div class="website-card-main">
+                    <div class="website-information">
+                        <h3>${statusText}</h3>
+                        <p>${escapeHTML(formatDate(record.checked_at))}</p>
+                        ${error}
+                    </div>
+                </div>
 
-                        <div class="website-card-icon">
-                            ${online ? "✓" : "×"}
-                        </div>
-
-                        <div class="website-information">
-
-                            <h3>${statusText}</h3>
-
-                            <p>${escapeHTML(formatDate(record.checked_at))}</p>
-
-                            ${error}
-
-                        </div>
-
+                <div class="website-card-details">
+                    <div class="website-metric">
+                        <span>HTTP STATUS</span>
+                        <strong>${httpStatus}</strong>
                     </div>
 
-                    <div class="website-card-details">
-
-                        <div class="website-metric">
-                            <span>HTTP STATUS</span>
-                            <strong>${httpStatus}</strong>
-                        </div>
-
-                        <div class="website-metric">
-                            <span>RESPONSE TIME</span>
-                            <strong>${response}</strong>
-                        </div>
-
+                    <div class="website-metric">
+                        <span>RESPONSE TIME</span>
+                        <strong>${response}</strong>
                     </div>
+                </div>
 
-                    <div class="website-card-status">
+                <div class="website-card-status">
+                    <span class="status-indicator ${statusClass}"></span>
+                    <span class="status-text ${statusClass}">
+                        ${online ? "Successful" : "Failed"}
+                    </span>
+                </div>
 
-                        <span class="status-indicator ${statusClass}"></span>
-
-                        <span class="status-text ${statusClass}">
-                            ${online ? "Successful" : "Failed"}
-                        </span>
-
-                    </div>
-
-                </article>
-            `;
-        }).join("");
+            </article>
+        `;
+    }).join("");
 }
 
 
 /* =========================================
-   27. LOAD WEBSITE DETAIL PAGE
+   25. LOAD WEBSITE DETAILS
 ========================================= */
 
 async function loadWebsiteDetails(websiteId) {
-    if (detailIsLoading) return;
-
     const website = getWebsiteById(websiteId);
 
     if (!website) return;
 
     selectedWebsiteId = websiteId;
+
+    const requestToken = ++detailLoadToken;
+
     detailIsLoading = true;
+
+    resetResponseZoom(false);
 
     showPage("detail");
     renderDetailCurrentStatus();
@@ -1722,6 +2152,7 @@ async function loadWebsiteDetails(websiteId) {
 
     currentResponseHistory = [];
     selectedResponseRange = "24h";
+    graphPlotConfig = null;
 
     if (elements.responseChart) {
         elements.responseChart._responsePoints = [];
@@ -1744,25 +2175,21 @@ async function loadWebsiteDetails(websiteId) {
     }
 
     try {
-        console.log(
-            `[LD Systems] Loading detail page for ${website.name}`
-        );
-
-        const [statistics, history] = await Promise.all([
+        const [statistics, history, recentEvents] = await Promise.all([
             fetchWebsiteStatistics(websiteId),
-            fetchResponseHistory(websiteId)
+            fetchResponseHistory(websiteId),
+            fetchRecentMonitoringEvents(websiteId)
         ]);
 
         if (
+            requestToken !== detailLoadToken ||
             selectedWebsiteId !== websiteId ||
             currentPage !== "detail"
-        ) {
-            return;
-        }
+        ) return;
 
         renderWebsiteStatistics(statistics);
         renderResponseChart(history);
-        renderMonitoringEvents(history);
+        renderMonitoringEvents(recentEvents);
 
         detailCache.set(websiteId, {
             statistics,
@@ -1770,27 +2197,20 @@ async function loadWebsiteDetails(websiteId) {
             updatedAt: new Date()
         });
 
-        setText(
-            elements.detailLastUpdated,
-            formatDate(new Date())
-        );
+        setText(elements.detailLastUpdated, formatDate(new Date()));
 
         console.log(
             `[LD Systems] Website details loaded for ${website.name}.`
         );
 
     } catch (error) {
-        console.error(
-            "[LD Systems] Website detail error:",
-            error
-        );
+        console.error("[LD Systems] Website detail error:", error);
 
         if (
+            requestToken !== detailLoadToken ||
             selectedWebsiteId !== websiteId ||
             currentPage !== "detail"
-        ) {
-            return;
-        }
+        ) return;
 
         if (elements.responseChart) {
             elements.responseChart.innerHTML = `
@@ -1805,21 +2225,21 @@ async function loadWebsiteDetails(websiteId) {
             elements.monitoringEvents.innerHTML = `
                 <div class="empty-state">
                     <h3>Unable to Load Monitoring Events</h3>
-                    <p>
-                        Check the database permissions and RPC functions.
-                    </p>
+                    <p>Check the database permissions and RPC functions.</p>
                 </div>
             `;
         }
 
     } finally {
-        detailIsLoading = false;
+        if (requestToken === detailLoadToken) {
+            detailIsLoading = false;
+        }
     }
 }
 
 
 /* =========================================
-   28. REFRESH DETAIL PAGE
+   26. REFRESH DETAIL PAGE
 ========================================= */
 
 async function refreshDetailPage() {
@@ -1840,9 +2260,7 @@ async function refreshDetailPage() {
         if (
             selectedWebsiteId !== websiteId ||
             currentPage !== "detail"
-        ) {
-            return;
-        }
+        ) return;
 
         await loadWebsiteDetails(websiteId);
 
@@ -1858,7 +2276,7 @@ async function refreshDetailPage() {
 
 
 /* =========================================
-   29. PAGE NAVIGATION
+   27. PAGE NAVIGATION
 ========================================= */
 
 function showPage(pageName) {
@@ -1872,14 +2290,10 @@ function showPage(pageName) {
     if (!pages[pageName]) return;
 
     Object.entries(pages).forEach(([name, page]) => {
-        if (page) {
-            page.hidden = name !== pageName;
-        }
+        if (page) page.hidden = name !== pageName;
     });
 
-    document.querySelectorAll(
-        ".nav-item[data-page]"
-    ).forEach(item => {
+    document.querySelectorAll(".nav-item[data-page]").forEach(item => {
         item.classList.toggle(
             "active",
             item.dataset.page === pageName
@@ -1890,7 +2304,6 @@ function showPage(pageName) {
         overview: "Overview",
         websites: "Websites",
         information: "Information",
-
         detail: selectedWebsiteId
             ? getWebsiteById(selectedWebsiteId)?.name || "Website Details"
             : "Website Details"
@@ -1904,11 +2317,7 @@ function showPage(pageName) {
     currentPage = pageName;
 
     if (pageName !== "detail") {
-        history.replaceState(
-            null,
-            "",
-            `#${pageName}`
-        );
+        history.replaceState(null, "", `#${pageName}`);
     }
 
     window.scrollTo({
@@ -1919,23 +2328,18 @@ function showPage(pageName) {
 
 
 /* =========================================
-   30. WEBSITE DETAIL BUTTON EVENTS
+   28. WEBSITE DETAIL BUTTONS
 ========================================= */
 
 function handleWebsiteDetailClick(event) {
-    const button = event.target.closest?.(
-        ".website-detail-button"
-    );
+    const button = event.target.closest?.(".website-detail-button");
 
     if (!button) return;
 
     const websiteId = button.dataset.websiteId;
 
-    if (!websiteId) return;
-
-    loadWebsiteDetails(websiteId);
+    if (websiteId) loadWebsiteDetails(websiteId);
 }
-
 
 if (elements.websiteList) {
     elements.websiteList.addEventListener(
@@ -1953,16 +2357,19 @@ if (elements.websiteDirectoryList) {
 
 
 /* =========================================
-   31. SIDEBAR NAVIGATION
+   29. SIDEBAR NAVIGATION
 ========================================= */
 
-document.querySelectorAll(
-    ".nav-item[data-page]"
-).forEach(item => {
+document.querySelectorAll(".nav-item[data-page]").forEach(item => {
     item.addEventListener("click", event => {
         event.preventDefault();
 
         selectedWebsiteId = null;
+
+        detailLoadToken++;
+        detailIsLoading = false;
+
+        resetResponseZoom(false);
 
         showPage(item.dataset.page);
     });
@@ -1970,12 +2377,17 @@ document.querySelectorAll(
 
 
 /* =========================================
-   32. BACK TO WEBSITES
+   30. BACK TO WEBSITES
 ========================================= */
 
 if (elements.detailBackButton) {
     elements.detailBackButton.addEventListener("click", () => {
         selectedWebsiteId = null;
+
+        detailLoadToken++;
+        detailIsLoading = false;
+
+        resetResponseZoom(false);
 
         showPage("websites");
     });
@@ -1983,7 +2395,7 @@ if (elements.detailBackButton) {
 
 
 /* =========================================
-   33. REFRESH BUTTONS
+   31. REFRESH BUTTONS
 ========================================= */
 
 if (elements.refreshButton) {
@@ -2009,7 +2421,7 @@ if (elements.detailRefreshButton) {
 
 
 /* =========================================
-   34. SEARCH AND FILTER
+   32. SEARCH AND FILTER
 ========================================= */
 
 if (elements.websiteSearch) {
@@ -2028,22 +2440,29 @@ if (elements.websiteStatusFilter) {
 
 
 /* =========================================
-   35. BROWSER BACK / FORWARD
+   33. BROWSER BACK / FORWARD
 ========================================= */
 
 window.addEventListener("hashchange", () => {
-    const requestedPage =
-        window.location.hash.replace("#", "");
+    const requestedPage = window.location.hash.replace("#", "");
 
-    if (
-        ["overview", "websites", "information"]
-            .includes(requestedPage)
-    ) {
+    if (["overview", "websites", "information"].includes(requestedPage)) {
         selectedWebsiteId = null;
+
+        detailLoadToken++;
+        detailIsLoading = false;
+
+        resetResponseZoom(false);
 
         showPage(requestedPage);
+
     } else {
         selectedWebsiteId = null;
+
+        detailLoadToken++;
+        detailIsLoading = false;
+
+        resetResponseZoom(false);
 
         showPage("overview");
     }
@@ -2051,7 +2470,7 @@ window.addEventListener("hashchange", () => {
 
 
 /* =========================================
-   36. AUTOMATIC DETAIL REFRESH
+   34. AUTOMATIC DETAIL REFRESH
 ========================================= */
 
 async function refreshAutomaticDetailData() {
@@ -2059,41 +2478,29 @@ async function refreshAutomaticDetailData() {
         currentPage !== "detail" ||
         !selectedWebsiteId ||
         detailIsLoading
-    ) {
-        return;
-    }
+    ) return;
 
     const websiteId = selectedWebsiteId;
 
     detailIsLoading = true;
 
     try {
-        const [statistics, history] = await Promise.all([
-            fetchWebsiteStatistics(websiteId),
-            fetchResponseHistory(websiteId)
-        ]);
+        const statistics = await fetchWebsiteStatistics(websiteId);
 
         if (
             currentPage !== "detail" ||
             selectedWebsiteId !== websiteId
-        ) {
-            return;
-        }
+        ) return;
 
         renderWebsiteStatistics(statistics);
-        renderResponseChart(history);
-        renderMonitoringEvents(history);
 
         detailCache.set(websiteId, {
+            ...detailCache.get(websiteId),
             statistics,
-            history,
             updatedAt: new Date()
         });
 
-        setText(
-            elements.detailLastUpdated,
-            formatDate(new Date())
-        );
+        setText(elements.detailLastUpdated, formatDate(new Date()));
 
     } catch (error) {
         console.error(
@@ -2108,20 +2515,121 @@ async function refreshAutomaticDetailData() {
 
 
 /* =========================================
-   37. AUTOMATIC REFRESH
+   35. MINUTELY RESPONSE GRAPH REFRESH
+========================================= */
+
+async function refreshResponseGraph() {
+    if (
+        currentPage !== "detail" ||
+        !selectedWebsiteId ||
+        graphIsLoading
+    ) return;
+
+    const websiteId = selectedWebsiteId;
+
+    graphIsLoading = true;
+
+    try {
+        const history = await fetchResponseHistory(websiteId);
+
+        if (
+            currentPage !== "detail" ||
+            selectedWebsiteId !== websiteId
+        ) return;
+
+        currentResponseHistory = history;
+
+        /*
+           Preserve the current zoom and free-pan position
+           when new monitoring measurements are retrieved.
+        */
+
+        renderResponseChart(history);
+
+        detailCache.set(websiteId, {
+            ...detailCache.get(websiteId),
+            history,
+            updatedAt: new Date()
+        });
+
+        console.log(
+            "[LD Systems] Response graph refreshed.",
+            history.length,
+            "measurements retrieved."
+        );
+
+    } catch (error) {
+        console.error(
+            "[LD Systems] Response graph refresh failed:",
+            error
+        );
+
+    } finally {
+        graphIsLoading = false;
+    }
+}
+
+
+/* =========================================
+   36. AUTOMATIC MIDNIGHT RESET
+========================================= */
+
+function scheduleMidnightGraphReset() {
+    if (midnightResetTimer) {
+        clearTimeout(midnightResetTimer);
+    }
+
+    const nextMidnight = getNextMidnight();
+
+    midnightResetTimer =
+        setTimeout(async () => {
+
+            console.log(
+                "[LD Systems] Midnight reached. Starting a new monitoring day."
+            );
+
+            if (
+                currentPage === "detail" &&
+                selectedWebsiteId &&
+                selectedResponseRange === "24h"
+            ) {
+                resetResponseZoom(false);
+
+                await refreshResponseGraph();
+            }
+
+            scheduleMidnightGraphReset();
+
+        }, nextMidnight.getTime() - Date.now());
+}
+
+
+/* =========================================
+   37. AUTOMATIC REFRESH TIMERS
 ========================================= */
 
 function startAutomaticRefresh() {
-    if (refreshTimer) {
-        clearInterval(refreshTimer);
-    }
+    if (refreshTimer) clearInterval(refreshTimer);
+    if (recentEventsTimer) clearInterval(recentEventsTimer);
+    if (graphRefreshTimer) clearInterval(graphRefreshTimer);
+    if (midnightResetTimer) clearTimeout(midnightResetTimer);
 
     refreshTimer = setInterval(async () => {
         await refreshMonitoringData();
-
         await refreshAutomaticDetailData();
-
     }, REFRESH_INTERVAL);
+
+    recentEventsTimer = setInterval(
+        refreshRecentMonitoringEvents,
+        RECENT_EVENTS_REFRESH_INTERVAL
+    );
+
+    graphRefreshTimer = setInterval(
+        refreshResponseGraph,
+        GRAPH_REFRESH_INTERVAL
+    );
+
+    scheduleMidnightGraphReset();
 }
 
 
@@ -2139,15 +2647,13 @@ async function initialiseApplication() {
         "[LD Systems] Initialising central monitoring dashboard..."
     );
 
+    installGraphZoomStyles();
+
     initialiseWebsites();
 
-    const requestedPage =
-        window.location.hash.replace("#", "");
+    const requestedPage = window.location.hash.replace("#", "");
 
-    if (
-        ["overview", "websites", "information"]
-            .includes(requestedPage)
-    ) {
+    if (["overview", "websites", "information"].includes(requestedPage)) {
         showPage(requestedPage);
     } else {
         showPage("overview");
@@ -2175,3 +2681,4 @@ if (document.readyState === "loading") {
 } else {
     initialiseApplication();
 }
+
